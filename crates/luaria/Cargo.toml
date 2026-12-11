@@ -12,6 +12,10 @@ path = "src/lib.rs"
 name = "luaria-cli"
 path = "src/bin/cli.rs"
 
+[[bin]]
+name = "luaria-mcp"
+path = "src/bin/mcp.rs"
+
 # UI webview: motor numa thread própria, HTTP local e WebKitGTK 6.0.
 [[bin]]
 name = "luaria"
