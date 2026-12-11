@@ -171,6 +171,8 @@ fn pular(d: &[u8], p: &mut usize, n: usize) -> Result<(), String> {
 /// Uma proto e o intervalo da sua seção de código dentro do chunk.
 pub struct Proto {
     pub sizecode: usize,
+    /// Quantos valores há na tabela de constantes do dump (`f->sizek`).
+    pub sizek: usize,
     pub codigo: std::ops::Range<usize>,
     /// Início do corpo da proto (onde está o header de 4 bytes: maxstacksize, numparams, nups, is_vararg).
     pub corpo_inicio: usize,
@@ -345,7 +347,7 @@ fn ler(bytecode: &[u8]) -> Result<Chunk, String> {
             p = fim;
         }
         let _ = inicio_proto;
-        saida.push(Proto { sizecode, codigo, corpo_inicio: inicio_corpo, filhos });
+        saida.push(Proto { sizecode, sizek: sizek as usize, codigo, corpo_inicio: inicio_corpo, filhos });
     }
     let principal = varint(bytecode, &mut p)? as usize;
     if principal >= saida.len() {

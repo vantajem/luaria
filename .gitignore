@@ -9,6 +9,8 @@ assets/ui/node_modules/
 /luaria
 /luaria-cli
 /luaria-gtk
+.run/
+logs/
 *.log
 *.dump
 *.bin

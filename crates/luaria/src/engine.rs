@@ -778,6 +778,11 @@ impl Motor {
         // (T2^-1) e o undump ainda aplica S nesse byte. As duas etapas são
         // incondicionais — o loader remapeia qualquer chunk, de qualquer tamanho.
         let final_ = self.codificar_chunk(&b)?;
+        if let Ok(dir) = std::env::var("LUARIA_DUMP_CHUNK") {
+            let _ = std::fs::write(format!("{dir}/canonico.bin"), &b);
+            let _ = std::fs::write(format!("{dir}/remapeado.bin"), self.chunk_remapeado.borrow().as_slice());
+            let _ = std::fs::write(format!("{dir}/arquivo.bin"), &final_);
+        }
         if std::env::var("LUARIA_DIAG").is_ok() {
             if let Ok(chunk) = crate::opcodes::ler_chunk(&b) {
                 if let Some(main) = chunk.protos.get(chunk.principal) {
@@ -1099,6 +1104,28 @@ impl Motor {
                 if let Some(tid) = crashed_tid.take() {
                     self.tids_crashed.borrow_mut().insert(tid);
                     log.push(format!("thread {tid} crashed (SIGSEGV), marked for avoidance"));
+                    if let Ok((r, si_addr)) = crate::remote::forensics(tid) {
+                        let rip_off = if r.rip >= self.alvo.base && r.rip < self.alvo.exec.1 {
+                            format!("+{:#x}", r.rip - self.alvo.base)
+                        } else {
+                            "fora do payload".to_string()
+                        };
+                        log.push(format!(
+                            "crash forensics: tid={tid} rip={:#x} ({rip_off}) si_addr={si_addr:#x} rsp={:#x} rax={:#x} rdi={:#x} rsi={:#x}",
+                            r.rip, r.rsp, r.rax, r.rdi, r.rsi
+                        ));
+                        // Backtrace: qwords na pilha que caem no segmento executável
+                        if let Ok(pilha) = self.alvo.bytes(r.rsp, 0x200) {
+                            let mut n = 0;
+                            for (i, w) in pilha.chunks(8).enumerate() {
+                                let v = u64::from_le_bytes(w.try_into().unwrap_or([0; 8]));
+                                if v > self.alvo.base && v < self.alvo.exec.1 && n < 24 {
+                                    log.push(format!("  rsp+{:#x}: ret +{:#x}", i * 8, v - self.alvo.base));
+                                    n += 1;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             e
@@ -1176,30 +1203,20 @@ impl Motor {
     ) -> Result<u64, ErroMotor> {
         // Obtém o proto principal (canonico) para validar tamanho e número de filhos
         let p0 = &crate::opcodes::percorrer(canonico).map_err(|e| ErroMotor::Io(e.to_string()))?[principal];
-        // O undump do cliente aplica S[byte] no byte de opcode (primeiro byte de cada instrução).
-        // A assinatura na memória tem esses bytes transformados por S.
+        // O chunk remapeado já está no índice interno (T2^-1). O undump aplica
+        // S no byte de opcode do arquivo (S_INV[interno]), devolvendo exatamente
+        // o índice interno — ou seja, a memória contém os bytes de `remapeado`
+        // sem transformação. A assinatura é o código remapeado verbatim.
         let code = remapeado
             .get(p0.codigo.clone())
             .ok_or_else(|| ErroMotor::Io("main proto code outside the remapped chunk".into()))?;
-        let mut mem_sig = Vec::new();
-        for chunk in code.chunks(4) {
-            if chunk.is_empty() { break; }
-            let mut word_bytes = [0u8; 4];
-            let n = chunk.len().min(4);
-            word_bytes[..n].copy_from_slice(&chunk[..n]);
-            // O undump aplica S no primeiro byte de cada instrução (byte de opcode)
-            word_bytes[0] = S[word_bytes[0] as usize];
-            mem_sig.extend_from_slice(&word_bytes);
-            if mem_sig.len() >= 16 {
-                break;
-            }
-        }
-        let mem_signature = &mem_sig[..mem_sig.len().min(16)];
-        log.push(format!("searching for signature (in-memory): {}", hex(&mem_signature)));
+        let mem_signature = &code[..code.len().min(16)];
+        log.push(format!("searching for signature (in-memory, remapeado verbatim): {}", hex(mem_signature)));
 
-        // Obtém os mapas de memória do processo
-        let maps = self.alvo.faixas();
-        
+        // Mapas frescos: a proto foi alocada depois do snapshot do attach
+        let maps = self.alvo.faixas_frescas();
+        let maps = &maps[..];
+
         // Filtra regiões candidatas: legíveis, tamanho razoável (inclui read-only e executáveis)
         let candidate_regions: Vec<_> = maps.iter()
             .filter(|m| m.perm.contains("r"))
@@ -1218,7 +1235,7 @@ impl Motor {
             while offset < region_size {
                 let read_size = chunk_size.min(region_size - offset);
                 let addr = region.ini + offset;
-                
+
                 if let Ok(bytes) = self.alvo.bytes(addr, read_size as usize) {
                     // Busca a assinatura (janela deslizante)
                     for i in 0..bytes.len().saturating_sub(mem_signature.len()) {
@@ -1280,21 +1297,58 @@ impl Motor {
             .map_err(|e| ErroMotor::Io(format!("chunk: {e}")))?;
         let principal = crate::opcodes::proto_principal(&canonico).unwrap_or(0);
         let cl = self.alvo.u64_em(f).map_err(|e| ErroMotor::Io(e.to_string()))?;
-        
+
         // Obtém o proto raiz da closure: neste build o ponteiro Proto está em closure + 0x18.
         // (Layout medido: GCHeader(16) + Proto* em 0x18 + upvalues...)
         let raiz = self.alvo.u64_em(cl + 0x18).map_err(|e| ErroMotor::Io(e.to_string()))?;
-        let raiz = if self.alvo.dentro_do_processo(raiz) && self.validar_proto(&raiz, &canonico, principal).unwrap_or(false) {
+        let dentro = self.alvo.dentro_do_processo(raiz);
+        let val = self.validar_proto(&raiz, &canonico, principal);
+        let exp = &protos[principal];
+        log.push(format!(
+            "gate: cl={cl:#x} raiz={raiz:#x} dentro={dentro} valid={:?} principal={principal} esperado(sizecode={}, filhos={}) runtime(a0={}, a8={})",
+            val, exp.sizecode, exp.filhos.len(),
+            self.alvo.u32_em(raiz + 0xa0).unwrap_or(u32::MAX),
+            self.alvo.u32_em(raiz + 0xa8).unwrap_or(u32::MAX),
+        ));
+        let raiz = if dentro && val.unwrap_or(false) {
             raiz
         } else {
             log.push(format!("main proto from closure invalid ({raiz:#x}), searching by signature..."));
+            // Diagnóstico: despeja a closure e cada ponteiro nela, procurando
+            // onde o código do chunk foi parar (assinatura = código remapeado).
+            if std::env::var("LUARIA_PROTO_DIAG").is_ok() {
+                let remap = self.chunk_remapeado.borrow();
+                let ini = protos[principal].codigo.start;
+                let sig = &remap[ini..(ini + 16).min(remap.len())];
+                let hdr = self.alvo.bytes(cl, 0x40).unwrap_or_default();
+                log.push(format!("proto-diag: closure={cl:#x} hdr[0..0x40]={}", hex(&hdr)));
+                for off in (0x08u64..0x40).step_by(8) {
+                    let Ok(cand) = self.alvo.u64_em(cl + off) else { continue };
+                    if cand <= 0x1000 || !self.alvo.dentro_do_processo(cand) { continue; }
+                    let corpo = self.alvo.bytes(cand, 0x120).unwrap_or_default();
+                    let mut achou = String::new();
+                    if !sig.is_empty() && corpo.len() >= sig.len() {
+                        for i in 0..=corpo.len() - sig.len() {
+                            if &corpo[i..i + sig.len()] == sig {
+                                achou = format!(" SIG@{i:#x}");
+                                break;
+                            }
+                        }
+                    }
+                    let u = |o: u64| self.alvo.u32_em(cand + o).unwrap_or(u32::MAX);
+                    log.push(format!(
+                        "proto-diag: closure+{off:#x} -> {cand:#x}: a0={} a8={} b0={}{achou}",
+                        u(0xa0), u(0xa8), u(0xb0)
+                    ));
+                }
+            }
             self.encontrar_proto_por_assinatura(&canonico, principal, self.chunk_remapeado.borrow().as_slice(), log)
                 .unwrap_or_else(|e| {
                     log.push(format!("signature search failed: {e}"));
                     0
                 })
         };
-        
+
         if raiz == 0 {
             return Err(ErroMotor::Io("could not find valid main proto".into()));
         }
@@ -1334,6 +1388,29 @@ impl Motor {
                 if code28 > 0x1000 {
                     let previa = self.alvo.bytes(code28, 16).unwrap_or_default();
                     log.push(format!("proto-diag: n{nivel} memoria_code28={}", hex(&previa)));
+                    // Comparação FULL do código na memória vs o remapeado: acha o
+                    // primeiro byte que divergiu (desync de opcode = crash na VM).
+                    if let Some(esp) = imagem.get(esperado.codigo.clone()) {
+                        let tam = (esperado.sizecode * 4).min(esp.len());
+                        if let Ok(mem) = self.alvo.bytes(code28, tam) {
+                            let mut dif = 0usize;
+                            for i in 0..tam {
+                                if mem[i] != esp[i] {
+                                    dif += 1;
+                                    if dif <= 4 {
+                                        let ini = i.saturating_sub(8);
+                                        log.push(format!(
+                                            "proto-diag: n{nivel} DIFF @+{i} (insn {}): mem={} esp={}",
+                                            i / 4,
+                                            hex(&mem[ini..(i + 8).min(tam)]),
+                                            hex(&esp[ini..(i + 8).min(tam)])
+                                        ));
+                                    }
+                                }
+                            }
+                            log.push(format!("proto-diag: n{nivel} code diff total={dif}/{tam} bytes"));
+                        }
+                    }
                 }
                 // Onde está o sizep neste build? Compara cada u32 do Proto com o
                 // número de filhas esperado do chunk; o offset certo é o mesmo em
@@ -1591,6 +1668,9 @@ impl Motor {
                     let ins = self.alvo.bytes(code, 32).unwrap_or_default();
                     log.push(format!("code[0..32]: {}", hex(&ins)));
                 }
+                if std::env::var("LUARIA_DIAG").is_ok() {
+                    self.diagnosticar_constantes(proto, log);
+                }
             }
         }
         if std::env::var("LUARIA_SEM_EXEC").is_ok() {
@@ -1618,10 +1698,15 @@ impl Motor {
             .ok()
             .and_then(|cl| self.alvo.bytes(cl + 5, 1).ok())
             .map_or(0, |b| u64::from(b[0]));
+        // O primeiro opcode (`PREPVARARGS`) pede `maxstacksize + numparams` slots
+        // acima de `top`. Como as closures das nativas já estão empilhadas, os
+        // parâmetros fixos do chunk (10 no wrapper) também já ocupam slots; somar
+        // a margem antiga de 8 aqui recusava execuções que o Luau aceita.
+        let numparams = self.numparams_do_chunk(func);
         let stack = self.alvo.u64_em(l + OFF_STACK).unwrap_or(0);
         let top = self.alvo.u64_em(l + OFF_TOP).unwrap_or(0);
         let (stack_last, nc) = self.ler_folga(l);
-        let necessarios = maxstack + MARGEM_EXEC_SLOTS;
+        let necessarios = maxstack + numparams + MARGEM_EXEC_SLOTS;
         match checar_folga(stack, top, stack_last, nc, necessarios) {
             Ok(livres) => log.push(format!("maxstack={maxstack} livres={livres} necessarios={necessarios}")),
             Err(m) => {
@@ -1824,6 +1909,90 @@ impl Motor {
         Ok(proto)
     }
 
+    /// `numparams` do Proto do chunk.
+    ///
+    /// O campo do Proto muda de posição entre builds; o `A` do `PREPVARARGS`
+    /// inicial é a fonte estável (e é o que o `luaD_precall` usa para completar
+    /// argumentos). Sem `PREPVARARGS` o chunk não é vararg: zero parâmetros.
+    fn numparams_do_chunk(&self, func: u64) -> u64 {
+        let Ok(cl) = self.alvo.u64_em(func) else {
+            return 0;
+        };
+        let Ok(proto) = self.proto_da_closure(cl) else {
+            return 0;
+        };
+        let Ok(code) = self.alvo.u64_em(proto + 0x28) else {
+            return 0;
+        };
+        let insn = self.alvo.u32_em(code).unwrap_or(0);
+        let op = self
+            .mapa_opcodes()
+            .ok()
+            .and_then(|m| m.byte_de("PREPVARARGS"));
+        if Some((insn & 0xff) as u8) == op {
+            u64::from(insn >> 8)
+        } else {
+            0
+        }
+    }
+
+    /// Diagnóstico (só com `LUARIA_DIAG`): onde estão `proto->sizek` e `proto->k`.
+    ///
+    /// O layout do Proto muda entre builds; em vez de confiar num offset fixo,
+    /// procura um u32 igual ao `sizek` do dump e testa cada campo ponteiro como
+    /// candidato à tabela de constantes (todos os `TValue.tt` válidos).
+    fn diagnosticar_constantes(&self, proto: u64, log: &mut Vec<String>) {
+        let Ok(chunk) = crate::opcodes::percorrer(&self.chunk_canonico.borrow()) else {
+            return;
+        };
+        let Some(principal) = chunk.last() else {
+            return;
+        };
+        let sizek = principal.sizek;
+        let hdr = self.alvo.bytes(proto, 0xc0).unwrap_or_default();
+        log.push(format!("proto hdr: {}", hex(&hdr)));
+        let mut onde = Vec::new();
+        for off in (0x8..0xc0u64).step_by(4) {
+            if self.alvo.u32_em(proto + off).ok() == Some(sizek as u32) {
+                onde.push(format!("+{off:#x}"));
+            }
+        }
+        log.push(format!("proto sizek={sizek} casa em {:?}", onde));
+        if sizek == 0 || sizek > 4096 {
+            return;
+        }
+        for off in (0x8..0xc0u64).step_by(8) {
+            let Ok(p) = self.alvo.u64_em(proto + off) else {
+                continue;
+            };
+            if p < 0x1000 || !self.alvo.dentro_do_processo(p) {
+                continue;
+            }
+            let Ok(bytes) = self.alvo.bytes(p, sizek * 16) else {
+                continue;
+            };
+            let mut ok = true;
+            for i in 0..sizek {
+                let tt = u32::from_le_bytes(bytes[i * 16 + 12..i * 16 + 16].try_into().unwrap());
+                if tt > 13 {
+                    ok = false;
+                    break;
+                }
+                let valor = u64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap());
+                if matches!(tt, 2 | 6 | 7 | 8 | 9 | 13)
+                    && valor != 0
+                    && !self.alvo.dentro_do_processo(valor)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                log.push(format!("proto k candidato: +{off:#x} -> {p:#x}"));
+            }
+        }
+    }
+
     /// Valida se um ponteiro parece ser um proto válido para o chunk dado.
     fn validar_proto(&self, proto: &u64, canonico: &[u8], principal: usize) -> Result<bool, ErroMotor> {
         if !self.alvo.dentro_do_processo(*proto) {
@@ -1831,11 +2000,11 @@ impl Motor {
         }
         let protos = crate::opcodes::percorrer(canonico).map_err(|e| ErroMotor::Io(e.to_string()))?;
         let expected = &protos[principal];
-        
+
         // Verifica sizecode e sizep
         let sizecode = self.alvo.u32_em(*proto + 0xa8).unwrap_or(u32::MAX) as usize;
         let sizep = self.alvo.u32_em(*proto + 0xa0).unwrap_or(u32::MAX) as usize;
-        
+
         Ok(sizecode == expected.sizecode && sizep == expected.filhos.len())
     }
 

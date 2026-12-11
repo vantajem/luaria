@@ -409,16 +409,26 @@ impl Alvo {
 
     /// Endereço cai numa faixa de memória do processo? Usado antes de seguir
     /// ponteiros lidos da memória (um valor podre viraria leitura de lixo).
+    /// Se não estiver no snapshot, relê o maps: o heap cresce depois do
+    /// attach e a proto da closure é alocada depois do snapshot inicial.
     pub fn dentro_do_processo(&self, addr: u64) -> bool {
         self.faixas.iter().any(|f| addr >= f.ini && addr < f.fim)
+            || ler_maps(self.pid)
+                .map(|ms| ms.iter().any(|f| addr >= f.ini && addr < f.fim))
+                .unwrap_or(false)
     }
 
     /// Endereço cai numa faixa gravável? É o filtro do patch de código: o
     /// `code` de uma proto está no heap, nunca no segmento executável.
     pub fn gravavel(&self, addr: u64) -> bool {
-        self.faixas
-            .iter()
-            .any(|f| addr >= f.ini && addr < f.fim && f.perm.starts_with("rw"))
+        let snap = |ms: &[Faixa]| ms.iter().any(|f| addr >= f.ini && addr < f.fim && f.perm.starts_with("rw"));
+        snap(&self.faixas) || ler_maps(self.pid).map(|ms| snap(&ms)).unwrap_or(false)
+    }
+
+    /// Mapas frescos do `/proc/<pid>/maps`, para varreduras que precisam cobrir
+    /// regiões alocadas depois do snapshot inicial.
+    pub fn faixas_frescas(&self) -> Vec<Faixa> {
+        ler_maps(self.pid).unwrap_or_else(|_| self.faixas.clone())
     }
 
     /// `[addr, addr+tam)` cabe inteira numa faixa gravável? Serve para readotar

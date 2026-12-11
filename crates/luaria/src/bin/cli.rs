@@ -882,15 +882,48 @@ fn cmd_exec(args: &[String]) {
         motor.anchors.luau_load.unwrap_or(0),
         motor.anchors.lua_d_call.unwrap_or(0)
     );
-    match motor.executar(&codigo) {
-        Ok(log) => {
-            for l in log {
+    let mut log = Vec::new();
+    match motor.executar_com_log(&codigo, &mut log) {
+        Ok(()) => {
+            for l in &log {
                 println!("[exec] {l}");
             }
             println!("[exec] ok");
+            salvar_log_exec(&log, None);
             servir_ponte(&motor, args.iter().any(|a| a == "--ficar"));
         }
-        Err(e) => erro(&e.to_string()),
+        Err(e) => {
+            for l in &log {
+                println!("[exec] {l}");
+            }
+            salvar_log_exec(&log, Some(&e.to_string()));
+            erro(&e.to_string())
+        }
+    }
+}
+
+/// Anexa o log do exec em `/tmp/luaria-exec.log` (com timestamp) para análise
+/// posterior — o terminal rola rápido demais quando o jogo trava.
+fn salvar_log_exec(log: &[String], erro: Option<&str>) {
+    use std::io::Write;
+    let mut f = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/luaria-exec.log")
+    {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(f, "==== exec @ {agora} ====");
+    for l in log {
+        let _ = writeln!(f, "[exec] {l}");
+    }
+    if let Some(e) = erro {
+        let _ = writeln!(f, "[erro] {e}");
     }
 }
 

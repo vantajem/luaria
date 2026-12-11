@@ -59,8 +59,10 @@ pub fn decidir(
 
 /// Slots que o `luau_load` + a sonda empurram antes da execução; o resto é folga.
 pub const SLOTS_CARGA: u64 = 4;
-/// Folga extra somada ao `maxstacksize` do proto antes de executar.
-pub const MARGEM_EXEC_SLOTS: u64 = 8;
+/// Folga extra somada ao que o `PREPVARARGS` do chunk exige
+/// (`maxstacksize + numparams`). O topo já contém as closures das nativas,
+/// então a exigência real é só a do primeiro opcode; a margem fica mínima.
+pub const MARGEM_EXEC_SLOTS: u64 = 1;
 /// `luaD_call` lança "C stack overflow" em 200 (0xc8).
 pub const MAX_NCCALLS: u16 = 180;
 
@@ -355,11 +357,11 @@ mod testes {
     }
 
     #[test]
-    fn maxstack_mais_margem_exige_264_livres() {
+    fn maxstack_mais_margem_exige_257_livres() {
         let necessarios = 255 + MARGEM_EXEC_SLOTS;
-        let (stack, top, last) = pilha_com(263);
+        let (stack, top, last) = pilha_com(256);
         assert!(checar_folga(stack, top, last, 0, necessarios).is_err());
-        let (stack, top, last) = pilha_com(264);
+        let (stack, top, last) = pilha_com(257);
         assert!(checar_folga(stack, top, last, 0, necessarios).is_ok());
     }
 

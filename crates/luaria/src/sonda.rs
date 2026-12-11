@@ -41,48 +41,57 @@ impl Motor {
     ) -> Result<Option<u64>, ErroMotor> {
         let stack_antes = self.alvo.u64_em(l + OFF_STACK).unwrap_or(0);
         let cru = compilar(FONTE_SONDA).map_err(|e| ErroMotor::Io(format!("sonda: {e}")))?;
-        // Mesmo preparo do script: enum -> interno (T2^-1) -> S_INV no opcode.
-        let b = self.codificar_chunk(&cru)?;
-        if b.len() > TAM_PROBE {
-            return Err(ErroMotor::Io(format!("probe of {} bytes does not fit in the page", b.len())));
-        }
-        let src = freio.stub + OFF_SONDA;
-        self.alvo.escrever(src, &b).map_err(|e| ErroMotor::Io(e.to_string()))?;
-        let nome = freio.stub + OFF_NOME;
-        let status = sessao
-            .chamar(&self.alvo, self.alvo.base + FN_CARREGAR, [l, nome, src, b.len() as u64, 0, 0], trap, 0)
-            .map_err(|e| ErroMotor::Io(e.to_string()))?;
-        let func = top_antes;
-        let carregou = status == 0 && self.alvo.u32_em(func + OFF_TT).ok() == Some(TT_FUNCAO);
-        if !carregou {
+        // `codificar_chunk` grava em `chunk_canonico`/`chunk_remapeado`, que o
+        // patch do SCRIPT ainda precisa — salva e restaura em volta da sonda.
+        let salva_c = self.chunk_canonico.borrow().clone();
+        let salva_r = self.chunk_remapeado.borrow().clone();
+        let resultado = (|| -> Result<Option<u64>, ErroMotor> {
+            // Mesmo preparo do script: enum -> interno (T2^-1) -> S_INV no opcode.
+            let b = self.codificar_chunk(&cru)?;
+            if b.len() > TAM_PROBE {
+                return Err(ErroMotor::Io(format!("probe of {} bytes does not fit in the page", b.len())));
+            }
+            let src = freio.stub + OFF_SONDA;
+            self.alvo.escrever(src, &b).map_err(|e| ErroMotor::Io(e.to_string()))?;
+            let nome = freio.stub + OFF_NOME;
+            let status = sessao
+                .chamar(&self.alvo, self.alvo.base + FN_CARREGAR, [l, nome, src, b.len() as u64, 0, 0], trap, 0)
+                .map_err(|e| ErroMotor::Io(e.to_string()))?;
+            let func = top_antes;
+            let carregou = status == 0 && self.alvo.u32_em(func + OFF_TT).ok() == Some(TT_FUNCAO);
+            if !carregou {
+                self.restaurar_topo(l, top_antes, stack_antes, log);
+                return Ok(None);
+            }
+            // confere o layout do Proto que o undump deixou (nada é reescrito)
+            let patch = self.patchar_codigo(func, &b, log);
+            if let Err(e) = patch {
+                log.push(format!("probe: patch failed: {e}"));
+                self.restaurar_topo(l, top_antes, stack_antes, log);
+                return Ok(None);
+            }
+            if let Err(e) = self.executar_estrategia(sessao, 1, 1, l, func, trap, log) {
+                log.push(format!("probe: execution failed: {e}"));
+                self.registrar_parada(sessao.tid, log);
+                self.restaurar_topo(l, top_antes, stack_antes, log);
+                return Ok(None);
+            }
+            let tt = self.alvo.u32_em(func + OFF_TT).unwrap_or(0xff);
+            let bits = self.alvo.u64_em(func).unwrap_or(0);
             self.restaurar_topo(l, top_antes, stack_antes, log);
-            return Ok(None);
-        }
-        // confere o layout do Proto que o undump deixou (nada é reescrito)
-        let patch = self.patchar_codigo(func, &b, log);
-        if let Err(e) = patch {
-            log.push(format!("probe: patch failed: {e}"));
-            self.restaurar_topo(l, top_antes, stack_antes, log);
-            return Ok(None);
-        }
-        if let Err(e) = self.executar_estrategia(sessao, 1, 1, l, func, trap, log) {
-            log.push(format!("probe: execution failed: {e}"));
-            self.registrar_parada(sessao.tid, log);
-            self.restaurar_topo(l, top_antes, stack_antes, log);
-            return Ok(None);
-        }
-        let tt = self.alvo.u32_em(func + OFF_TT).unwrap_or(0xff);
-        let bits = self.alvo.u64_em(func).unwrap_or(0);
-        self.restaurar_topo(l, top_antes, stack_antes, log);
-        let place = place_do_resultado(tt, bits);
-        log.push(match place {
-            Some(p) => format!("sonda: jogo, PlaceId {p}"),
-            None => format!("sonda: LuaApp (tt={tt})"),
-        });
-        if std::env::var("LUARIA_VERBOSE").is_ok() {
-            eprintln!("[sonda] L={l:#x} tt={tt} place={place:?}");
-        }
-        Ok(place)
+            let place = place_do_resultado(tt, bits);
+            log.push(match place {
+                Some(p) => format!("sonda: jogo, PlaceId {p}"),
+                None => format!("sonda: LuaApp (tt={tt})"),
+            });
+            if std::env::var("LUARIA_VERBOSE").is_ok() {
+                eprintln!("[sonda] L={l:#x} tt={tt} place={place:?}");
+            }
+            Ok(place)
+        })();
+        *self.chunk_canonico.borrow_mut() = salva_c;
+        *self.chunk_remapeado.borrow_mut() = salva_r;
+        resultado
     }
 }
 

@@ -14,6 +14,21 @@ pub const PTRACE_GETREGS: i32 = 12;
 pub const PTRACE_SETREGS: i32 = 13;
 pub const PTRACE_CONT: i32 = 7;
 pub const PTRACE_KILL: i32 = 8;
+pub const PTRACE_GETSIGINFO: i32 = 0x4202;
+
+/// Forensics de crash: registradores + `si_addr` do sinal na thread parada.
+pub fn forensics(tid: i32) -> io::Result<(Regs, u64)> {
+    let r = regs(tid)?;
+    let mut si = [0u8; 128];
+    let ok = unsafe { ptrace(PTRACE_GETSIGINFO, tid, std::ptr::null_mut(), si.as_mut_ptr() as *mut u8) };
+    // x86_64: si_addr fica no offset 16 da siginfo (depois de signo/errno/code)
+    let addr = if ok == 0 {
+        u64::from_le_bytes(si[16..24].try_into().unwrap_or([0; 8]))
+    } else {
+        0
+    };
+    Ok((r, addr))
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
