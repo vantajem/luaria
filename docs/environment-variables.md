@@ -11,7 +11,8 @@ Every variable the code reads. None is required.
 | `LUARIA_LOG` | most recent log between `/tmp/luaria-client.log` and the Mocktail internal log | Client log that the UI and `tools/unc.sh` follow |
 | `LUARIA_SCRIPTS` | `~/.local/share/luaria/scripts` | Folder for the Scripts tab |
 | `LUARIA_CHANGELOG` | `CHANGELOG.md` in the current directory | File read by the Home page. Without it, Home shows the empty state |
-| `LUARIA_IDENTIDADE` | `8` | Non-zero elevates the VM default capability mask while the chunk runs (restored afterwards) and is the value reported by `getthreadidentity`. `0` keeps the sandbox |
+| `LUARIA_IDENTIDADE` | `8` | Non-zero elevates the VM default capability mask and is the value reported by `getthreadidentity`. The mask stays for the client session, so scripts that yield keep permissions. `0` keeps the sandbox |
+| `LUARIA_RESTAURAR_CAPACIDADE` | off | `1` restores the default capability mask at the end of each chunk. Code resumed after a yield then loses permissions |
 | `LUARIA_NATIVAS` | on | `0` turns the natives off (`getrawmetatable`, `setreadonly`, `getgc`...) |
 | `LUARIA_WRAP` | off | `1` wraps the script in `pcall`. An error becomes a boolean return |
 | `LUARIA_PERMITIR_MAIN` | off | `1` accepts the `Main` thread in the remote call. Freezes rendering; test only |

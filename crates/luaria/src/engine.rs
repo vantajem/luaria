@@ -1157,8 +1157,11 @@ impl Motor {
     /// global (BSS, zerado neste build): a thread capturada não pode criar
     /// instâncias nem ler instâncias internas. O Proto carregado por `luau_load`
     /// também nasce sem máscara, então cai nesse objeto. Elevá-lo aqui cobre o
-    /// chunk do executor; o guard devolve o valor original no fim, inclusive em
-    /// erro. `LUARIA_IDENTIDADE=0` desliga.
+    /// chunk do executor e o código que ele agenda; por padrão a máscara fica
+    /// elevada até o cliente fechar, porque scripts cedem e continuam depois via
+    /// agendador. `LUARIA_RESTAURAR_CAPACIDADE=1` devolve o valor no fim do
+    /// chunk (o código após um yield perde as permissões); `LUARIA_IDENTIDADE=0`
+    /// desliga tudo.
     fn elevar_capacidade(&self, log: &mut Vec<String>) -> Option<RestaurarCapacidade<'_>> {
         if identidade_pedida() == 0 {
             log.push("capability: LUARIA_IDENTIDADE=0, chunk keeps the default sandbox".into());
@@ -1174,15 +1177,27 @@ impl Motor {
             log.push(format!("capability: write at {addr:#x} failed: {e}"));
             return None;
         }
+        let restaurar = std::env::var("LUARIA_RESTAURAR_CAPACIDADE")
+            .map(|v| v != "0")
+            .unwrap_or(false);
         log.push(format!(
-            "capability: default mask {antes:#x} -> {:#x} (restored after the chunk)",
-            self.alvo.u64_em(addr).unwrap_or(0)
+            "capability: default mask {antes:#x} -> {:#x} ({})",
+            self.alvo.u64_em(addr).unwrap_or(0),
+            if restaurar {
+                "restored after the chunk"
+            } else {
+                "kept for the client session"
+            }
         ));
-        Some(RestaurarCapacidade {
-            alvo: &self.alvo,
-            addr,
-            antes,
-        })
+        if restaurar {
+            Some(RestaurarCapacidade {
+                alvo: &self.alvo,
+                addr,
+                antes,
+            })
+        } else {
+            None
+        }
     }
 
     /// Põe a closure do script no topo da pilha de `l` e devolve o endereço dela.
