@@ -7,7 +7,9 @@
 --
 -- Sem `pcall` de propósito: o fast-pcall da Roblox não sobrevive à chamada
 -- remota (já matou o cliente). Cada linha aqui é guardada por `type`/`nil` em
--- vez de proteção de erro.
+-- vez de proteção de erro. A exceção é `getnilinstances`: instâncias internas
+-- restritas recusam a leitura de `.Parent` e a única forma de pular é `pcall`
+-- (ver o wrapper).
 
 local env = {}
 
@@ -275,12 +277,22 @@ if type(n_gg) == "function" then
 end
 
 -- Instância sem pai não aparece no DataModel, só no GC. game também tem Parent nil e fica de fora.
+-- Instâncias internas restritas (HttpRequest, MessageBusConnection) recusam a leitura de `.Parent`
+-- nesta capability: sem proteção a listagem inteira morre com "lacking capability". Elas ficam de
+-- fora porque não dá para afirmar que o pai é nil sem ler; as demais são verificadas normalmente.
+local function pai_de(o)
+    return o.Parent
+end
+
 if type(n_gg) == "function" then
     publicar("getnilinstances", marcar(function()
         local lista = {}
         for _, obj in n_gg(false) do
-            if typeof(obj) == "Instance" and obj ~= game and obj.Parent == nil then
-                lista[#lista + 1] = obj
+            if typeof(obj) == "Instance" and obj ~= game then
+                local ok, pai = pcall(pai_de, obj)
+                if ok and pai == nil then
+                    lista[#lista + 1] = obj
+                end
             end
         end
         return lista

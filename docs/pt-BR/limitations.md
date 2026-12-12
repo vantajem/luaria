@@ -11,7 +11,7 @@ O que não funciona, funciona só em parte, ou depende de trabalho que ainda nã
 - **Scripts longos travam o jogo.** A chamada remota segura todas as threads até voltar. Abortar no meio não é seguro: o `luaD_call` foi tomado no meio da pilha do jogo e um retorno forçado corrompe o estado. Scripts devem ser curtos.
 - **Thread principal.** O motor recusa a `Main`, porque a chamada remota segura o render enquanto espera. Ele espera uma thread de script (`RBX Worker`).
 - **Sem `pcall` do lado C por padrão.** Erro de script sobe pelo `luaD_call` do jogo. `LUARIA_WRAP=1` embrulha em `pcall`.
-- **Capability reduzida.** A thread capturada costuma ter menos permissões que a principal (sem `CreateInstances`, `Players`, `Network`). O chunk recebe uma máscara elevada por `LUARIA_IDENTIDADE`; sem isso `Instance.new` e `Drawing` falham.
+- **Capability elevada durante o chunk.** A thread capturada começa sem permissões de script (`CreateInstances`, leitura de instâncias internas). Com `LUARIA_IDENTIDADE` diferente de 0 (padrão 8), o motor eleva a máscara padrão do VM durante o chunk e a restaura no fim; `0` mantém o sandbox. O número devolvido por `getthreadidentity` é o pedido, não a identidade numérica do cliente.
 - **Chunk grande.** Acima de um tamanho, o carregador do cliente aplica a verificação de assinatura do Roblox e recusa o bytecode. O motor ajusta essa checagem em memória; é um patch de um byte, idempotente.
 - **Profundidade.** A descida em protos para em 64 níveis. Protos com tamanho divergente do esperado abortam o patch.
 - **Retry.** Se a thread parada estiver num estado que o carregador não aceita, a tentativa falha e o motor tenta de novo, até 3 vezes.
@@ -34,7 +34,7 @@ Estas funções existem e cobrem casos comuns, mas não reproduzem o comportamen
 - `Drawing`: Frame, TextLabel e ImageLabel viram objetos numa ScreenGui. Triangle e Quad preenchidos saem só com contorno.
 - `newcclosure`: closure via `coroutine.wrap`. Erro dentro mata a closure; sem recursão nem yield.
 - `getrunningscripts`, `getloadedmodules`: heurística. Encontram envs de script pelo GC; uma tabela de usuário com campo `script` também conta. `getloadedmodules` lista módulo com env vivo, não o histórico de `require`.
-- `getinstances`, `getscripts`, `getnilinstances`: árvore do DataModel e instâncias sem pai vindas do GC.
+- `getinstances`, `getscripts`, `getnilinstances`: árvore do DataModel e instâncias sem pai vindas do GC. `getnilinstances` omite uma instância restrita quando a leitura de `.Parent` falha.
 - `cloneref`, `compareinstances`: proxy de tabela, não a instância real.
 - `checkcaller` sempre devolve `true`.
 - `getthreadidentity`/`setthreadidentity` guardam um número; não mudam a capability real da thread.

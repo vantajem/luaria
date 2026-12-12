@@ -11,7 +11,7 @@ What does not work, works only partly, or depends on work not yet done. Measured
 - **Long scripts freeze the game.** The remote call holds all threads until it returns. Aborting in the middle is not safe: `luaD_call` was taken in the middle of the game's stack, and a forced return corrupts the state. Keep scripts short.
 - **Main thread.** The engine refuses `Main`, because the remote call holds the renderer while it waits. It waits for a script thread (`RBX Worker`).
 - **No C-side `pcall` by default.** Script errors propagate through the game's `luaD_call`. `LUARIA_WRAP=1` wraps the script in `pcall`.
-- **Reduced capability.** The captured thread usually has fewer permissions than the main one (no `CreateInstances`, `Players`, `Network`). The chunk receives an elevated mask through `LUARIA_IDENTIDADE`; without it `Instance.new` and `Drawing` fail.
+- **Capability is elevated for the chunk.** The captured thread starts without script permissions (`CreateInstances`, reading internal instances). With `LUARIA_IDENTIDADE` non-zero (default 8) the engine raises the VM default capability mask for the duration of the chunk and restores it afterwards; `0` keeps the sandbox. The number returned by `getthreadidentity` is the requested value, not the client's numeric identity.
 - **Large chunks.** Above a certain size, the client's loader applies the Roblox signature check and refuses the bytecode. The engine adjusts that check in memory; it is a one-byte patch and idempotent.
 - **Depth.** The descent through protos stops at 64 levels. Protos whose size diverges from what is expected abort the patch.
 - **Retry.** If the stopped thread is in a state the loader does not accept, the attempt fails and the engine tries again, up to 3 times.
@@ -34,7 +34,7 @@ These functions exist and cover common cases, but do not reproduce the real beha
 - `Drawing`: Frame, TextLabel and ImageLabel become objects inside a ScreenGui. Filled Triangle and Quad come out as outlines only.
 - `newcclosure`: a closure built on `coroutine.wrap`. An error inside kills the closure; no recursion or yield.
 - `getrunningscripts`, `getloadedmodules`: heuristics. They find script envs through the GC; a user table with a `script` field also counts. `getloadedmodules` lists modules with a live env, not the `require` history.
-- `getinstances`, `getscripts`, `getnilinstances`: DataModel tree and parentless instances taken from the GC.
+- `getinstances`, `getscripts`, `getnilinstances`: DataModel tree and parentless instances taken from the GC. `getnilinstances` omits a restricted instance when reading its `.Parent` fails.
 - `cloneref`, `compareinstances`: table proxy, not the real instance.
 - `checkcaller` always returns `true`.
 - `getthreadidentity`/`setthreadidentity` store a number; they do not change the thread's real capability.

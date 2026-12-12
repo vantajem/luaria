@@ -11,7 +11,7 @@ Todas as variáveis lidas pelo código. Nenhuma é obrigatória.
 | `LUARIA_LOG` | log mais recente entre `/tmp/luaria-client.log` e o log interno do Mocktail | Log do cliente que a UI e `tools/unc.sh` acompanham |
 | `LUARIA_SCRIPTS` | `~/.local/share/luaria/scripts` | Pasta da aba Scripts |
 | `LUARIA_CHANGELOG` | `CHANGELOG.md` no diretório atual | Arquivo lido pela Home. Sem ele, a Home mostra o estado vazio |
-| `LUARIA_IDENTIDADE` | `8` | Capability do chunk. `0` mantém o chunk sandboxed |
+| `LUARIA_IDENTIDADE` | `8` | Diferente de 0 eleva a máscara padrão de capability do VM durante o chunk (restaurada no fim) e é o valor devolvido por `getthreadidentity`. `0` mantém o sandbox |
 | `LUARIA_NATIVAS` | ligado | `0` desliga as nativas (`getrawmetatable`, `setreadonly`, `getgc`...) |
 | `LUARIA_WRAP` | desligado | `1` embrulha o script em `pcall`. Erro vira retorno booleano |
 | `LUARIA_PERMITIR_MAIN` | desligado | `1` aceita a thread `Main` na chamada remota. Congela o render; só para teste |

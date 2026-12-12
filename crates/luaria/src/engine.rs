@@ -40,9 +40,9 @@ pub(crate) const OFF_REGIAO: u64 = 0x760;
 pub(crate) const OFF_PONTE_PAGINA: u64 = 0x768;
 pub(crate) const OFF_PONTE_ANEL: u64 = 0x770;
 
-/// Identidade/elevação pedida por `LUARIA_IDENTIDADE`. Sem a variável, eleva para 8
-/// (validado ao vivo em 25/10: `GetService("Players")` e `Instance.new` passam a
-/// funcionar). `0` desliga e mantém o chunk sandboxed.
+/// Valor de `LUARIA_IDENTIDADE` (padrão 8). Qualquer valor diferente de 0 liga a
+/// elevação de capability; o número em si é só o que `getthreadidentity` devolve,
+/// não a identidade interna do cliente. `0` desliga e mantém o chunk sandboxed.
 pub(crate) fn identidade_pedida() -> u32 {
     identidade_de(std::env::var("LUARIA_IDENTIDADE").ok().as_deref())
 }
@@ -57,6 +57,9 @@ fn identidade_de(v: Option<&str>) -> u32 {
 
 // Nome do chunk (C string): o f_parser faz strlen nele.
 pub(crate) const OFF_NOME: u64 = 0x780;
+/// Objeto global de capability usado pelo verificador quando o Proto não tem
+/// máscara própria (BSS, começa zerado). Fica elevado só durante o chunk.
+pub(crate) const OFF_CAPACIDADE_PADRAO: u64 = 0x744_F410;
 // Fonte do probe de "estou num jogo?" — área livre antes do descritor.
 pub(crate) const OFF_PROBE: u64 = 0x200;
 pub(crate) const TAM_PROBE: usize = 0x100;
@@ -237,6 +240,20 @@ const TAM_MIN_VERIFICACAO: usize = 0x118;
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Restaura a máscara de capability padrão do VM no fim da execução, inclusive
+/// quando o chunk erra e o `fase_remota` retorna antes do fim.
+struct RestaurarCapacidade<'a> {
+    alvo: &'a crate::process::Alvo,
+    addr: u64,
+    antes: u64,
+}
+
+impl Drop for RestaurarCapacidade<'_> {
+    fn drop(&mut self) {
+        let _ = self.alvo.escrever(self.addr, &self.antes.to_le_bytes());
+    }
 }
 
 pub struct Motor {
@@ -1092,6 +1109,7 @@ impl Motor {
             }
 
             let nativas = self.preparar_nativas(&sessao, trap, freio.stub, log);
+            let _capacidade = self.elevar_capacidade(log);
             let src_addr = self.regiao_dados(&sessao, freio.stub, trap)?;
             self.alvo.escrever(src_addr, chunk).map_err(|e| ErroMotor::Io(e.to_string()))?;
             let (func, assinatura) =
@@ -1132,6 +1150,40 @@ impl Motor {
         })
     }
 
+
+    /// Eleva a capability padrão do VM enquanto o chunk roda.
+    ///
+    /// O verificador do cliente usa, para funções sem máscara própria, um objeto
+    /// global (BSS, zerado neste build): a thread capturada não pode criar
+    /// instâncias nem ler instâncias internas. O Proto carregado por `luau_load`
+    /// também nasce sem máscara, então cai nesse objeto. Elevá-lo aqui cobre o
+    /// chunk do executor; o guard devolve o valor original no fim, inclusive em
+    /// erro. `LUARIA_IDENTIDADE=0` desliga.
+    fn elevar_capacidade(&self, log: &mut Vec<String>) -> Option<RestaurarCapacidade<'_>> {
+        if identidade_pedida() == 0 {
+            log.push("capability: LUARIA_IDENTIDADE=0, chunk keeps the default sandbox".into());
+            return None;
+        }
+        let addr = self.alvo.base + OFF_CAPACIDADE_PADRAO;
+        let antes = self.alvo.u64_em(addr).ok()?;
+        if antes != 0 {
+            log.push(format!("capability: {addr:#x} already {antes:#x}, left as is"));
+            return None;
+        }
+        if let Err(e) = self.alvo.escrever(addr, &u64::MAX.to_le_bytes()) {
+            log.push(format!("capability: write at {addr:#x} failed: {e}"));
+            return None;
+        }
+        log.push(format!(
+            "capability: default mask {antes:#x} -> {:#x} (restored after the chunk)",
+            self.alvo.u64_em(addr).unwrap_or(0)
+        ));
+        Some(RestaurarCapacidade {
+            alvo: &self.alvo,
+            addr,
+            antes,
+        })
+    }
 
     /// Põe a closure do script no topo da pilha de `l` e devolve o endereço dela.
     ///
